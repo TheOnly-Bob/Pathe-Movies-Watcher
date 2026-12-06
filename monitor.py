@@ -147,7 +147,7 @@ def inspect_screenings(group_size: int) -> dict:
     not_yet_showing = "this movie is not yet showing in cinemas" in film_text
     has_movie_in_cinema = "sahbek" in cinema_text_content and "rajel" in cinema_text_content
 
-    sessions = fetch_showtimes_from_pathe_api(FILM_URL)
+    sessions = fetch_showtimes_from_pathe_api(FILM_URL, film_resp.text)
     ov_sessions = [s for s in sessions if s["is_ov"]] or sessions
 
     chosen = None
