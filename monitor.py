@@ -55,7 +55,6 @@ def main() -> None:
     not_yet_showing = "this movie is not yet showing in cinemas" in film_text
     has_doomsday_in_cinema = "avengers" in cinema_text and "doomsday" in cinema_text
 
-    # Check if any link points toward ticketing / session checkout
     booking_links = []
     for a in film_soup.find_all("a", href=True):
         href = a["href"].lower()
