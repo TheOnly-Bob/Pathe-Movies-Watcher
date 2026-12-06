@@ -1,4 +1,4 @@
 {
-  "schedule_notified": false,
-  "booking_notified": false
+  "schedule_notified": true,
+  "booking_notified": true
 }
