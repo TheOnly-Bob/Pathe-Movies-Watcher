@@ -191,21 +191,24 @@ def seat_tip_for_group(group_size: int) -> str:
 
 def inspect_screenings(group_size: int) -> dict:
     film_resp = fetch_get(FILM_URL)
-    cinema_resp = fetch_get(CINEMA_URL)
-    film_resp.raise_for_status()
-    cinema_resp.raise_for_status()
-
-    if is_blocked_page(film_resp.text) or is_blocked_page(cinema_resp.text):
+    if film_resp.status_code == 403 or is_blocked_page(film_resp.text):
         return {"blocked": True}
+    film_resp.raise_for_status()
+
+    cinema_text_content = ""
+    try:
+        cinema_resp = fetch_get(CINEMA_URL)
+        if cinema_resp.status_code == 200 and not is_blocked_page(cinema_resp.text):
+            cinema_soup = BeautifulSoup(cinema_resp.text, "html.parser")
+            cinema_text_content = " ".join(cinema_soup.get_text(" ", strip=True).split()).lower()
+    except Exception:
+        pass
 
     film_soup = BeautifulSoup(film_resp.text, "html.parser")
-    cinema_soup = BeautifulSoup(cinema_resp.text, "html.parser")
-
     film_text = " ".join(film_soup.get_text(" ", strip=True).split()).lower()
-    cinema_text = " ".join(cinema_soup.get_text(" ", strip=True).split()).lower()
 
     not_yet_showing = "this movie is not yet showing in cinemas" in film_text
-    has_movie_in_cinema = "sahbek" in cinema_text and "rajel" in cinema_text
+    has_movie_in_cinema = "sahbek" in cinema_text_content and "rajel" in cinema_text_content
 
     sessions = fetch_showtimes_from_pathe_api(FILM_URL)
     ov_sessions = [s for s in sessions if s["is_ov"]] or sessions
@@ -227,7 +230,6 @@ def inspect_screenings(group_size: int) -> dict:
         "all_times": [s["time"] for s in ov_sessions],
         "seat_tip": seat_tip_for_group(group_size),
     }
-
 
 def main() -> None:
     state = load_state()
