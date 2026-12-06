@@ -1,14 +1,16 @@
 import json
 import os
 import re
+from datetime import datetime, timedelta
 from bs4 import BeautifulSoup
 from curl_cffi import requests
 
 FILM_URL = "https://www.pathe.tn/en/films/sahbek-rajel-3-3-57186"
 CINEMA_URL = "https://www.pathe.tn/en/cinemas/cinema-pathe-azur-city"
+CINEMA_SLUG = "cinema-pathe-azur-city"
 CINEMA_NAME = "Pathé Azur City"
 STATE_FILE = "state.json"
-PREFERRED_TIME = None  # Set e.g. "21:00" or None for earliest Original Version
+PREFERRED_TIME = None  # e.g. "21:00" or None for earliest Original Version
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = str(os.environ["TELEGRAM_CHAT_ID"])
@@ -24,7 +26,7 @@ def send_telegram(message: str) -> None:
     resp.raise_for_status()
 
 
-def sync_group_size_from_telegram(state: dict) -> int:
+def sync_group_size_from_telegram(state: dict) -> int | None:
     group_size = state.get("group_size")
     last_update_id = state.get("last_update_id")
 
@@ -41,7 +43,7 @@ def sync_group_size_from_telegram(state: dict) -> int:
         resp.raise_for_status()
         updates = resp.json().get("result", [])
     except Exception:
-        return group_size if isinstance(group_size, int) and group_size > 0 else 1
+        return group_size if isinstance(group_size, int) and group_size > 0 else None
 
     max_seen_id = last_update_id
     for upd in updates:
@@ -63,7 +65,7 @@ def sync_group_size_from_telegram(state: dict) -> int:
     if max_seen_id is not None:
         state["last_update_id"] = max_seen_id
 
-    return group_size if isinstance(group_size, int) and group_size >= 1 else 1
+    return group_size if isinstance(group_size, int) and group_size >= 1 else None
 
 
 def load_state() -> dict:
@@ -84,18 +86,17 @@ def save_state(state: dict) -> None:
         json.dump(state, f, indent=2)
 
 
-def fetch_html(url: str) -> str:
-    resp = requests.get(
+def fetch_get(url: str) -> requests.Response:
+    return requests.get(
         url,
         impersonate="chrome120",
         headers={
+            "Accept": "application/json, text/html;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9,fr;q=0.8",
-            "Referer": "https://www.pathe.tn/",
+            "Referer": FILM_URL,
         },
         timeout=25,
     )
-    resp.raise_for_status()
-    return resp.text
 
 
 def is_blocked_page(text: str) -> bool:
@@ -103,37 +104,83 @@ def is_blocked_page(text: str) -> bool:
     return "access error" in low or "allo houston" in low or "reference :" in low
 
 
-def extract_ov_times(html: str) -> list[str]:
-    soup = BeautifulSoup(html, "html.parser")
-    found: dict[str, bool] = {}
+def fetch_showtimes_from_pathe_api(film_url: str) -> list[dict]:
+    """
+    Extracts the numeric show slug from FILM_URL (e.g. '57186') and queries
+    Pathé Tunisia's showtime API endpoints for Pathé Azur City.
+    """
+    m = re.search(r"-(\d+)/?$", film_url.strip())
+    if not m:
+        return []
+    show_id = m.group(1)
 
-    # 1. Look at elements containing HH:MM times
-    for tag in soup.find_all(["a", "button", "span", "div", "li"]):
-        txt = " ".join(tag.get_text(" ", strip=True).split())
-        if len(txt) > 120:
-            continue
-        m = re.search(r"\b([01]?\d|2[0-3]):[0-5]\d\b", txt)
-        if not m:
-            continue
-        t = m.group(0)
-        parent = tag.find_parent(["section", "article", "li", "div"])
-        ctx = (" ".join(parent.get_text(" ", strip=True).split()) if parent else txt).upper()
-        is_vf = "VF" in ctx and "VO" not in ctx
-        is_ov = any(k in ctx for k in ["VOSTFR", "VOST", "VO", "VA"]) and not is_vf
-        if t not in found or is_ov:
-            found[t] = is_ov
+    # Check today and tomorrow so evening tests still find full-day sessions
+    dates = [
+        datetime.utcnow().strftime("%Y-%m-%d"),
+        (datetime.utcnow() + timedelta(days=1)).strftime("%Y-%m-%d"),
+    ]
 
-    # 2. Also check any JSON/script blocks for showtime hours
-    for script in soup.find_all("script"):
-        raw = script.string or ""
-        if not raw:
-            continue
-        for m in re.finditer(r'"(?:start|time|hour|showtime|seance|date)[^"]*"\s*:\s*"[^"]*?([01]?\d|2[0-3]):([0-5]\d)', raw, re.I):
-            t = f"{int(m.group(1)):02d}:{m.group(2)}"
-            found.setdefault(t, True)
+    candidate_urls = [
+        f"https://www.pathe.tn/api/show/{show_id}/showtimes/{CINEMA_SLUG}/{d}"
+        for d in dates
+    ] + [
+        f"https://www.pathe.tn/api/show/{show_id}/showtimes?cinema={CINEMA_SLUG}&date={d}"
+        for d in dates
+    ] + [
+        f"https://www.pathe.tn/api/cinema/{CINEMA_SLUG}/shows",
+    ]
 
-    ov_times = sorted([t for t, is_ov in found.items() if is_ov])
-    return ov_times if ov_times else sorted(found.keys())
+    sessions: list[dict] = []
+    for api_url in candidate_urls:
+        try:
+            resp = fetch_get(api_url)
+            if resp.status_code != 200 or is_blocked_page(resp.text):
+                continue
+            data = resp.json()
+        except Exception:
+            continue
+
+        blob = json.dumps(data)
+        if show_id not in blob and "showtimes" not in api_url:
+            continue
+
+        # Walk JSON recursively for objects containing a time/start field
+        stack = [data]
+        while stack:
+            curr = stack.pop()
+            if isinstance(curr, dict):
+                raw_time = str(
+                    curr.get("time")
+                    or curr.get("startTime")
+                    or curr.get("start")
+                    or curr.get("date")
+                    or ""
+                )
+                tm = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", raw_time)
+                if tm:
+                    t_str = f"{int(tm.group(1)):02d}:{tm.group(2)}"
+                    version = str(
+                        curr.get("version")
+                        or curr.get("language")
+                        or curr.get("tag")
+                        or ""
+                    ).upper()
+                    is_vf = "VF" in version and "VO" not in version
+                    is_ov = any(k in version for k in ["VOSTFR", "VOST", "VO", "VA"]) or not is_vf
+                    sessions.append({"time": t_str, "is_ov": is_ov, "version": version or "OV"})
+                stack.extend(curr.values())
+            elif isinstance(curr, list):
+                stack.extend(curr)
+
+        if sessions:
+            break
+
+    # Deduplicate by time
+    unique: dict[str, dict] = {}
+    for s in sessions:
+        if s["time"] not in unique or s["is_ov"]:
+            unique[s["time"]] = s
+    return sorted(unique.values(), key=lambda x: x["time"])
 
 
 def seat_tip_for_group(group_size: int) -> str:
@@ -143,21 +190,16 @@ def seat_tip_for_group(group_size: int) -> str:
 
 
 def inspect_screenings(group_size: int) -> dict:
-    film_html = fetch_html(FILM_URL)
-    cinema_html = fetch_html(CINEMA_URL)
+    film_resp = fetch_get(FILM_URL)
+    cinema_resp = fetch_get(CINEMA_URL)
+    film_resp.raise_for_status()
+    cinema_resp.raise_for_status()
 
-    if is_blocked_page(film_html) or is_blocked_page(cinema_html):
-        return {
-            "blocked": True,
-            "schedule_available": False,
-            "booking_available": False,
-            "first_ov_time": None,
-            "all_times": [],
-            "seat_tip": seat_tip_for_group(group_size),
-        }
+    if is_blocked_page(film_resp.text) or is_blocked_page(cinema_resp.text):
+        return {"blocked": True}
 
-    film_soup = BeautifulSoup(film_html, "html.parser")
-    cinema_soup = BeautifulSoup(cinema_html, "html.parser")
+    film_soup = BeautifulSoup(film_resp.text, "html.parser")
+    cinema_soup = BeautifulSoup(cinema_resp.text, "html.parser")
 
     film_text = " ".join(film_soup.get_text(" ", strip=True).split()).lower()
     cinema_text = " ".join(cinema_soup.get_text(" ", strip=True).split()).lower()
@@ -165,28 +207,24 @@ def inspect_screenings(group_size: int) -> dict:
     not_yet_showing = "this movie is not yet showing in cinemas" in film_text
     has_movie_in_cinema = "sahbek" in cinema_text and "rajel" in cinema_text
 
-    ov_times = extract_ov_times(film_html)
-    chosen_time = None
-    if PREFERRED_TIME and PREFERRED_TIME in ov_times:
-        chosen_time = PREFERRED_TIME
-    elif ov_times:
-        chosen_time = ov_times[0]
+    sessions = fetch_showtimes_from_pathe_api(FILM_URL)
+    ov_sessions = [s for s in sessions if s["is_ov"]] or sessions
 
-    booking_links = [
-        a["href"]
-        for a in film_soup.find_all("a", href=True)
-        if any(w in a["href"].lower() or w in a.get_text(" ", strip=True).lower() for w in ["ticket", "billet", "book", "session", "seance"])
-    ]
+    chosen = None
+    if PREFERRED_TIME:
+        chosen = next((s for s in ov_sessions if s["time"] == PREFERRED_TIME), None)
+    if not chosen and ov_sessions:
+        chosen = ov_sessions[0]
 
-    schedule_available = (not not_yet_showing) or has_movie_in_cinema or (len(ov_times) > 0)
-    booking_available = (len(ov_times) > 0) or (len(booking_links) > 0)
+    schedule_available = (not not_yet_showing) or has_movie_in_cinema or len(sessions) > 0
+    booking_available = len(sessions) > 0
 
     return {
         "blocked": False,
         "schedule_available": schedule_available,
         "booking_available": booking_available,
-        "first_ov_time": chosen_time,
-        "all_times": ov_times,
+        "first_ov_time": chosen["time"] if chosen else None,
+        "all_times": [s["time"] for s in ov_sessions],
         "seat_tip": seat_tip_for_group(group_size),
     }
 
@@ -197,15 +235,20 @@ def main() -> None:
 
     group_size = sync_group_size_from_telegram(state)
 
-    if state.get("group_size") is None and not state.get("asked_group_size"):
-        send_telegram("how many of u ? (Reply with a number, e.g. 1, 2, 3, 4)")
-        state["asked_group_size"] = True
+    # 1. Ask for group size first and WAIT until user answers before sending seat advice
+    if group_size is None:
+        if not state.get("asked_group_size"):
+            send_telegram("how many of u ? (Reply with a number, e.g. 1, 2, 3, 4)")
+            state["asked_group_size"] = True
+        if json.dumps(state, sort_keys=True) != old_state_snapshot:
+            save_state(state)
+        return
 
     result = inspect_screenings(group_size)
     print("DEBUG:", result)
 
-    if result["blocked"]:
-        print("Akamai blocked request on this run; skipping state change so next run retries.")
+    if result.get("blocked"):
+        print("Akamai blocked request on this run; retrying next run.")
         if json.dumps(state, sort_keys=True) != old_state_snapshot:
             save_state(state)
         return
@@ -224,15 +267,14 @@ def main() -> None:
         state["schedule_notified"] = True
 
     if result["booking_available"] and not state.get("booking_notified"):
-        times_str = ", ".join(result["all_times"]) if result["all_times"] else "Check page"
-        first_str = result["first_ov_time"] or "Check page"
+        times_str = ", ".join(result["all_times"])
         send_telegram(
-            f"🎟️ Screenings / booking info at {CINEMA_NAME}!\n"
-            f"🕒 First Original Version time: {first_str}\n"
-            f"📅 All detected times: {times_str}\n"
+            f"🎟️ Screenings open at {CINEMA_NAME}!\n"
+            f"🕒 First Original Version time: {result['first_ov_time']}\n"
+            f"📅 All detected OV times: {times_str}\n"
             f"👥 Group size: {group_size}\n"
             f"💺 Seat strategy: {result['seat_tip']}\n"
-            f"🔗 {FILM_URL}"
+            f"🔗 Book now: {FILM_URL}"
         )
         state["booking_notified"] = True
 
