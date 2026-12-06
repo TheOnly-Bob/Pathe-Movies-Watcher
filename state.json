@@ -1,6 +1,6 @@
 {
-  "schedule_notified": true,
-  "booking_notified": true,
+  "schedule_notified": false,
+  "booking_notified": false,
   "group_size": null,
   "asked_group_size": true,
   "last_update_id": null
