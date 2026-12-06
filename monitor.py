@@ -7,7 +7,7 @@ FILM_URL = "https://www.pathe.tn/en/films/avengers-doomsday-55390"
 CINEMA_URL = "https://www.pathe.tn/en/cinemas/cinema-pathe-azur-city"
 STATE_FILE = "state.json"
 
-BOT_TOKEN = os.environ[9172959016:AAHmFPE5uHyn4h9UZUFME7tiXakLEd5C3JU]
+BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ[7338707274]
 
 HEADERS = {
