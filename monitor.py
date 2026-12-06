@@ -104,84 +104,21 @@ def is_blocked_page(text: str) -> bool:
     return "access error" in low or "allo houston" in low or "reference :" in low
 
 
-def fetch_showtimes_from_pathe_api(film_url: str) -> list[dict]:
-    """
-    Extracts the numeric show slug from FILM_URL (e.g. '57186') and queries
-    Pathé Tunisia's showtime API endpoints for Pathé Azur City.
-    """
+def fetch_showtimes_from_pathe_api(film_url: str, film_html: str = "") -> list[dict]:
     m = re.search(r"-(\d+)/?$", film_url.strip())
     if not m:
         return []
     show_id = m.group(1)
 
-    # Check today and tomorrow so evening tests still find full-day sessions
-    dates = [
-        datetime.utcnow().strftime("%Y-%m-%d"),
-        (datetime.utcnow() + timedelta(days=1)).strftime("%Y-%m-%d"),
-    ]
+    # 1. Inspect embedded JSON (__NEXT_DATA__ / Nuxt / inline JSON) in film_html
+    if film_html:
+        api_paths = set(re.findall(r'["\'](/api/[^"\']+)["\']', film_html))
+        if api_paths:
+            print("DEBUG_API_PATHS:", sorted(api_paths))
 
-    candidate_urls = [
-        f"https://www.pathe.tn/api/show/{show_id}/showtimes/{CINEMA_SLUG}/{d}"
-        for d in dates
-    ] + [
-        f"https://www.pathe.tn/api/show/{show_id}/showtimes?cinema={CINEMA_SLUG}&date={d}"
-        for d in dates
-    ] + [
-        f"https://www.pathe.tn/api/cinema/{CINEMA_SLUG}/shows",
-    ]
-
-    sessions: list[dict] = []
-    for api_url in candidate_urls:
-        try:
-            resp = fetch_get(api_url)
-            if resp.status_code != 200 or is_blocked_page(resp.text):
-                continue
-            data = resp.json()
-        except Exception:
-            continue
-
-        blob = json.dumps(data)
-        if show_id not in blob and "showtimes" not in api_url:
-            continue
-
-        # Walk JSON recursively for objects containing a time/start field
-        stack = [data]
-        while stack:
-            curr = stack.pop()
-            if isinstance(curr, dict):
-                raw_time = str(
-                    curr.get("time")
-                    or curr.get("startTime")
-                    or curr.get("start")
-                    or curr.get("date")
-                    or ""
-                )
-                tm = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", raw_time)
-                if tm:
-                    t_str = f"{int(tm.group(1)):02d}:{tm.group(2)}"
-                    version = str(
-                        curr.get("version")
-                        or curr.get("language")
-                        or curr.get("tag")
-                        or ""
-                    ).upper()
-                    is_vf = "VF" in version and "VO" not in version
-                    is_ov = any(k in version for k in ["VOSTFR", "VOST", "VO", "VA"]) or not is_vf
-                    sessions.append({"time": t_str, "is_ov": is_ov, "version": version or "OV"})
-                stack.extend(curr.values())
-            elif isinstance(curr, list):
-                stack.extend(curr)
-
-        if sessions:
-            break
-
-    # Deduplicate by time
-    unique: dict[str, dict] = {}
-    for s in sessions:
-        if s["time"] not in unique or s["is_ov"]:
-            unique[s["time"]] = s
-    return sorted(unique.values(), key=lambda x: x["time"])
-
+        next_data = re.search(r'<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>', film_html, re.S)
+        if next_data:
+            print("DEBUG_NEXT_DATA_SAMPLE:", next_data.group(1)[:400])
 
 def seat_tip_for_group(group_size: int) -> str:
     if group_size == 1:
