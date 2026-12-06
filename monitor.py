@@ -8,7 +8,7 @@ CINEMA_URL = "https://www.pathe.tn/en/cinemas/cinema-pathe-azur-city"
 STATE_FILE = "state.json"
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-CHAT_ID = os.environ[7338707274]
+CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (compatible; PatheDoomsdayWatcher/1.0)"
