@@ -3,7 +3,7 @@ import os
 from curl_cffi import requests
 from bs4 import BeautifulSoup
 
-FILM_URL = "https://www.pathe.tn/en/films/avengers-doomsday-55390"
+FILM_URL = "https://www.pathe.tn/en/films/sahbek-rajel-3-3-57186"
 CINEMA_URL = "https://www.pathe.tn/en/cinemas/cinema-pathe-azur-city"
 STATE_FILE = "state.json"
 
