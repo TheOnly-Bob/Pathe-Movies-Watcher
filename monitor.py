@@ -130,58 +130,97 @@ def inspect_screenings(group_size: int) -> dict:
         def on_response(resp):
             try:
                 ct = resp.headers.get("content-type", "")
-                if "json" in ct and ("show" in resp.url or "session" in resp.url or "film" in resp.url or "cinema" in resp.url):
+                if "json" in ct and "pathe.tn" in resp.url:
                     captured_json.append(resp.text())
             except Exception:
                 pass
 
         page.on("response", on_response)
-        page.goto(FILM_URL, wait_until="networkidle", timeout=45000)
-        page.wait_for_timeout(2000)
+        page.goto(FILM_URL, wait_until="domcontentloaded", timeout=45000)
+        page.wait_for_timeout(4000)
 
-        # Dismiss cookie banner if present and try selecting Pathé Azur City
-        for label in ["Accept", "Accepter", "Azur City", "Pathé Azur City"]:
+        # 1. Dismiss cookie banner if present
+        for label in ["Accept", "Accepter", "Tout accepter", "Continue"]:
             try:
-                loc = page.get_by_text(label, exact=False).first
-                if loc.is_visible(timeout=1500):
-                    loc.click(timeout=2000)
-                    page.wait_for_timeout(1200)
+                btn = page.get_by_role("button", name=re.compile(label, re.I)).first
+                if btn.is_visible(timeout=1000):
+                    btn.click(timeout=1500)
+                    page.wait_for_timeout(1000)
             except Exception:
                 pass
+
+        # 2. Click "Book now" / "Sessions" / "Pathé Azur City" if present
+        for label in ["Book", "Sessions", "Séances", "Azur City"]:
+            try:
+                el = page.get_by_text(re.compile(label, re.I)).first
+                if el.is_visible(timeout=1500):
+                    el.click(timeout=2000)
+                    page.wait_for_timeout(2000)
+            except Exception:
+                pass
+
+        def extract_sessions_from_dom() -> list[dict]:
+            raw_items = page.evaluate(
+                """() => {
+                    const results = [];
+                    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+                    let node;
+                    while ((node = walker.nextNode())) {
+                        const txt = (node.nodeValue || '').trim();
+                        if (/^([01]?\\d|2[0-3]):[0-5]\\d$/.test(txt)) {
+                            const el = node.parentElement;
+                            const card = el.closest('a, button, [role="button"], li, article, div') || el;
+                            const cardText = (card.innerText || '').replace(/\\s+/g, ' ').trim();
+                            results.push({ time: txt, context: cardText });
+                        }
+                    }
+                    return results;
+                }"""
+            )
+            found = []
+            for item in raw_items:
+                ctx = item["context"].upper()
+                is_vf = "VF" in ctx and "VO" not in ctx
+                is_original = any(tag in ctx for tag in ["VOSTFR", "VOST", "VO", "VA"]) and not is_vf
+                found.append(
+                    {
+                        "time": item["time"],
+                        "is_original": is_original,
+                        "context": item["context"],
+                    }
+                )
+            return found
+
+        sessions = extract_sessions_from_dom()
+
+        # 3. If today has no remaining sessions (e.g. evening), click the next date tab
+        if not sessions:
+            try:
+                date_tabs = page.locator("button, a, [role='tab']").filter(
+                    has_text=re.compile(r"\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun|Lun|Mar|Mer|Jeu|Ven|Sam|Dim)\b", re.I)
+                )
+                if date_tabs.count() > 1:
+                    date_tabs.nth(1).click(timeout=2500)
+                    page.wait_for_timeout(2500)
+                    sessions = extract_sessions_from_dom()
+            except Exception:
+                pass
+
+        # 4. Fallback: scan intercepted Pathé JSON payloads for showtimes
+        if not sessions and captured_json:
+            blob = "\n".join(captured_json)
+            for m in re.finditer(r'"(?:start|time|hour|showtime|date)[^"]*"\s*:\s*"[^"]*?([01]?\d|2[0-3]):([0-5]\d)', blob, re.I):
+                sessions.append(
+                    {
+                        "time": f"{m.group(1)}:{m.group(2)}",
+                        "is_original": True,
+                        "context": "JSON API",
+                    }
+                )
 
         body_text = page.inner_text("body")
         not_yet_showing = "this movie is not yet showing in cinemas" in body_text.lower()
 
-        # 1. Collect all time slots visible on the page
-        sessions = []
-        for el in page.locator("a, button, [role='button']").all():
-            try:
-                txt = " ".join(el.inner_text().split())
-            except Exception:
-                continue
-            time_match = re.search(r"\b([01]?\d|2[0-3]):[0-5]\d\b", txt)
-            if not time_match:
-                continue
-
-            upper_txt = txt.upper()
-            is_vf = "VF" in upper_txt and "VO" not in upper_txt
-            is_original = any(tag in upper_txt for tag in ["VOSTFR", "VOST", "VO", "VA"]) and not is_vf
-
-            sessions.append(
-                {
-                    "time": time_match.group(0),
-                    "is_original": is_original,
-                    "locator": el,
-                }
-            )
-
-        # 2. Fallback: extract times from intercepted Pathé JSON responses
-        if not sessions and captured_json:
-            blob = "\n".join(captured_json)
-            for m in re.finditer(r"\b([01]?\d|2[0-3]):[0-5]\d\b", blob):
-                sessions.append({"time": m.group(0), "is_original": True, "locator": None})
-
-        # Deduplicate by time while keeping Original Version priority
         unique_by_time: dict[str, dict] = {}
         for s in sessions:
             t = s["time"]
@@ -198,25 +237,24 @@ def inspect_screenings(group_size: int) -> dict:
             chosen = ov_sessions[0]
 
         seat_recommendation = "Click the session time on Pathé to view live seat availability."
-        booking_found = False
+        booking_found = chosen is not None
 
         if chosen:
-            booking_found = True
-            if chosen["locator"] is not None:
-                try:
-                    chosen["locator"].click(timeout=5000)
-                    page.wait_for_load_state("networkidle", timeout=20000)
-                    page.wait_for_timeout(2500)
+            try:
+                time_el = page.get_by_text(chosen["time"], exact=True).first
+                if time_el.is_visible(timeout=2000):
+                    time_el.click(timeout=4000)
+                    page.wait_for_timeout(3500)
 
                     raw_seats = page.evaluate(
                         """() => {
-                            const nodes = document.querySelectorAll('[data-seat], [aria-label*="seat" i], [aria-label*="siège" i], button[class*="seat" i], circle[class*="seat" i]');
+                            const nodes = document.querySelectorAll('[data-seat], [aria-label*="seat" i], [aria-label*="siège" i], button[class*="seat" i], circle[class*="seat" i], rect[class*="seat" i]');
                             const free = [];
                             for (const n of nodes) {
                                 const cls = (n.className || '').toString().toLowerCase();
                                 const disabled = n.disabled || cls.includes('occupied') || cls.includes('unavailable') || cls.includes('sold') || cls.includes('taken');
                                 if (disabled) continue;
-                                const label = n.getAttribute('data-seat') || n.getAttribute('aria-label') || n.innerText || '';
+                                const label = n.getAttribute('data-seat') || n.getAttribute('aria-label') || n.textContent || '';
                                 const m = label.match(/([A-Z])\\s*-?\\s*(\\d+)/i);
                                 if (m) free.push({ row: m[1].toUpperCase(), num: parseInt(m[2], 10) });
                             }
@@ -225,9 +263,10 @@ def inspect_screenings(group_size: int) -> dict:
                     )
                     if raw_seats:
                         seat_recommendation = pick_best_seats(raw_seats, group_size)
-                except Exception:
-                    pass
+            except Exception:
+                pass
 
+        print("DEBUG_BODY_SAMPLE:", " ".join(body_text.split())[:350])
         browser.close()
         return {
             "schedule_available": (not not_yet_showing) or len(ordered) > 0,
@@ -236,7 +275,6 @@ def inspect_screenings(group_size: int) -> dict:
             "all_times": [s["time"] for s in ov_sessions],
             "seat_suggestion": seat_recommendation,
         }
-
 
 def main() -> None:
     state = load_state()
