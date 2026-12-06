@@ -249,6 +249,7 @@ def main() -> None:
         state["asked_group_size"] = True
 
     result = inspect_screenings(group_size)
+    print("DEBUG:", result)
 
     if result["schedule_available"] and not state.get("schedule_notified"):
         time_line = (
