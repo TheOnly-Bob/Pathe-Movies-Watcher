@@ -7,7 +7,7 @@ from playwright.sync_api import sync_playwright
 FILM_URL = "https://www.pathe.tn/en/films/sahbek-rajel-3-3-57186"
 CINEMA_NAME = "Pathé Azur City"
 STATE_FILE = "state.json"
-PREFERRED_TIME = None  # Set e.g. "21:00" for a specific time, or None for earliest OV
+PREFERRED_TIME = None  # e.g. "21:00" or None for earliest Original Version
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = str(os.environ["TELEGRAM_CHAT_ID"])
@@ -24,10 +24,6 @@ def send_telegram(message: str) -> None:
 
 
 def sync_group_size_from_telegram(state: dict) -> int:
-    """
-    Checks recent Telegram messages from CHAT_ID for a standalone number
-    (e.g. '4') and stores it in state['group_size'].
-    """
     group_size = state.get("group_size")
     last_update_id = state.get("last_update_id")
 
@@ -66,9 +62,7 @@ def sync_group_size_from_telegram(state: dict) -> int:
     if max_seen_id is not None:
         state["last_update_id"] = max_seen_id
 
-    if not isinstance(group_size, int) or group_size < 1:
-        return 1
-    return group_size
+    return group_size if isinstance(group_size, int) and group_size >= 1 else 1
 
 
 def load_state() -> dict:
@@ -91,7 +85,7 @@ def save_state(state: dict) -> None:
 
 def pick_best_seats(available_seats: list[dict], group_size: int) -> str:
     if not available_seats:
-        return "Seat map loaded, but no free seat coordinates were exposed."
+        return "Open the booking link to select seats (seat map requires interactive session step)."
 
     rows = sorted({s["row"] for s in available_seats})
     ideal_row_idx = int(len(rows) * 0.65)
@@ -127,17 +121,40 @@ def pick_best_seats(available_seats: list[dict], group_size: int) -> str:
 
 
 def inspect_screenings(group_size: int) -> dict:
+    captured_json: list[str] = []
+
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page(viewport={"width": 1280, "height": 900})
+
+        def on_response(resp):
+            try:
+                ct = resp.headers.get("content-type", "")
+                if "json" in ct and ("show" in resp.url or "session" in resp.url or "film" in resp.url or "cinema" in resp.url):
+                    captured_json.append(resp.text())
+            except Exception:
+                pass
+
+        page.on("response", on_response)
         page.goto(FILM_URL, wait_until="networkidle", timeout=45000)
-        page.wait_for_timeout(2500)
+        page.wait_for_timeout(2000)
+
+        # Dismiss cookie banner if present and try selecting Pathé Azur City
+        for label in ["Accept", "Accepter", "Azur City", "Pathé Azur City"]:
+            try:
+                loc = page.get_by_text(label, exact=False).first
+                if loc.is_visible(timeout=1500):
+                    loc.click(timeout=2000)
+                    page.wait_for_timeout(1200)
+            except Exception:
+                pass
 
         body_text = page.inner_text("body")
         not_yet_showing = "this movie is not yet showing in cinemas" in body_text.lower()
 
+        # 1. Collect all time slots visible on the page
         sessions = []
-        for el in page.locator("a, button").all():
+        for el in page.locator("a, button, [role='button']").all():
             try:
                 txt = " ".join(el.inner_text().split())
             except Exception:
@@ -146,28 +163,33 @@ def inspect_screenings(group_size: int) -> dict:
             if not time_match:
                 continue
 
-            parent_txt = el.evaluate(
-                "el => (el.closest('section, article, li, div') || el).innerText"
-            )
-            if CINEMA_NAME.lower() not in parent_txt.lower():
-                continue
-
-            is_original = (
-                any(tag in parent_txt.upper() for tag in ["VOSTFR", "VOST", " VO", "VA"])
-                and "VF" not in parent_txt.upper()
-            )
+            upper_txt = txt.upper()
+            is_vf = "VF" in upper_txt and "VO" not in upper_txt
+            is_original = any(tag in upper_txt for tag in ["VOSTFR", "VOST", "VO", "VA"]) and not is_vf
 
             sessions.append(
                 {
                     "time": time_match.group(0),
                     "is_original": is_original,
-                    "raw": txt,
                     "locator": el,
                 }
             )
 
-        ov_sessions = [s for s in sessions if s["is_original"]] or sessions
-        ov_sessions.sort(key=lambda s: s["time"])
+        # 2. Fallback: extract times from intercepted Pathé JSON responses
+        if not sessions and captured_json:
+            blob = "\n".join(captured_json)
+            for m in re.finditer(r"\b([01]?\d|2[0-3]):[0-5]\d\b", blob):
+                sessions.append({"time": m.group(0), "is_original": True, "locator": None})
+
+        # Deduplicate by time while keeping Original Version priority
+        unique_by_time: dict[str, dict] = {}
+        for s in sessions:
+            t = s["time"]
+            if t not in unique_by_time or s["is_original"]:
+                unique_by_time[t] = s
+
+        ordered = sorted(unique_by_time.values(), key=lambda x: x["time"])
+        ov_sessions = [s for s in ordered if s["is_original"]] or ordered
 
         chosen = None
         if PREFERRED_TIME:
@@ -175,41 +197,43 @@ def inspect_screenings(group_size: int) -> dict:
         if not chosen and ov_sessions:
             chosen = ov_sessions[0]
 
-        seat_recommendation = "Select a session on the page to view live seats."
+        seat_recommendation = "Click the session time on Pathé to view live seat availability."
         booking_found = False
 
         if chosen:
             booking_found = True
-            try:
-                chosen["locator"].click(timeout=5000)
-                page.wait_for_load_state("networkidle", timeout=20000)
-                page.wait_for_timeout(2500)
+            if chosen["locator"] is not None:
+                try:
+                    chosen["locator"].click(timeout=5000)
+                    page.wait_for_load_state("networkidle", timeout=20000)
+                    page.wait_for_timeout(2500)
 
-                raw_seats = page.evaluate(
-                    """() => {
-                        const nodes = document.querySelectorAll('[data-seat], [aria-label*="seat" i], [aria-label*="siège" i], button[class*="seat" i]');
-                        const free = [];
-                        for (const n of nodes) {
-                            const cls = (n.className || '').toString().toLowerCase();
-                            const disabled = n.disabled || cls.includes('occupied') || cls.includes('unavailable') || cls.includes('sold') || cls.includes('taken');
-                            if (disabled) continue;
-                            const label = n.getAttribute('data-seat') || n.getAttribute('aria-label') || n.innerText || '';
-                            const m = label.match(/([A-Z])\\s*-?\\s*(\\d+)/i);
-                            if (m) free.push({ row: m[1].toUpperCase(), num: parseInt(m[2], 10) });
-                        }
-                        return free;
-                    }"""
-                )
-                if raw_seats:
-                    seat_recommendation = pick_best_seats(raw_seats, group_size)
-            except Exception:
-                pass
+                    raw_seats = page.evaluate(
+                        """() => {
+                            const nodes = document.querySelectorAll('[data-seat], [aria-label*="seat" i], [aria-label*="siège" i], button[class*="seat" i], circle[class*="seat" i]');
+                            const free = [];
+                            for (const n of nodes) {
+                                const cls = (n.className || '').toString().toLowerCase();
+                                const disabled = n.disabled || cls.includes('occupied') || cls.includes('unavailable') || cls.includes('sold') || cls.includes('taken');
+                                if (disabled) continue;
+                                const label = n.getAttribute('data-seat') || n.getAttribute('aria-label') || n.innerText || '';
+                                const m = label.match(/([A-Z])\\s*-?\\s*(\\d+)/i);
+                                if (m) free.push({ row: m[1].toUpperCase(), num: parseInt(m[2], 10) });
+                            }
+                            return free;
+                        }"""
+                    )
+                    if raw_seats:
+                        seat_recommendation = pick_best_seats(raw_seats, group_size)
+                except Exception:
+                    pass
 
         browser.close()
         return {
-            "schedule_available": (not not_yet_showing) or len(sessions) > 0,
+            "schedule_available": (not not_yet_showing) or len(ordered) > 0,
             "booking_available": booking_found,
             "first_ov_time": chosen["time"] if chosen else None,
+            "all_times": [s["time"] for s in ov_sessions],
             "seat_suggestion": seat_recommendation,
         }
 
@@ -240,9 +264,11 @@ def main() -> None:
         state["schedule_notified"] = True
 
     if result["booking_available"] and not state.get("booking_notified"):
+        times_list = ", ".join(result["all_times"]) if result["all_times"] else result["first_ov_time"]
         send_telegram(
             f"🎟️ Ticket reservations open at {CINEMA_NAME}!\n"
             f"🕒 First Original Version showtime: {result['first_ov_time']}\n"
+            f"📅 All detected OV times: {times_list}\n"
             f"👥 Group size: {group_size}\n"
             f"💺 Best available seat(s): {result['seat_suggestion']}\n"
             f"🔗 Book now: {FILM_URL}"
