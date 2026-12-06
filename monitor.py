@@ -7,13 +7,10 @@ from playwright.sync_api import sync_playwright
 FILM_URL = "https://www.pathe.tn/en/films/sahbek-rajel-3-3-57186"
 CINEMA_NAME = "Pathé Azur City"
 STATE_FILE = "state.json"
-
-# Seat & showtime preferences
-GROUP_SIZE = 1          # Change to 2, 3, or 4 if going with a group
-PREFERRED_TIME = None   # Set e.g. "21:00" to target a specific hour, or None for earliest
+PREFERRED_TIME = None  # Set e.g. "21:00" for a specific time, or None for earliest OV
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
+CHAT_ID = str(os.environ["TELEGRAM_CHAT_ID"])
 
 
 def send_telegram(message: str) -> None:
@@ -26,9 +23,63 @@ def send_telegram(message: str) -> None:
     resp.raise_for_status()
 
 
+def sync_group_size_from_telegram(state: dict) -> int:
+    """
+    Checks recent Telegram messages from CHAT_ID for a standalone number
+    (e.g. '4') and stores it in state['group_size'].
+    """
+    group_size = state.get("group_size")
+    last_update_id = state.get("last_update_id")
+
+    params = {"timeout": 2}
+    if last_update_id is not None:
+        params["offset"] = last_update_id + 1
+
+    try:
+        resp = requests.get(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates",
+            params=params,
+            timeout=15,
+        )
+        resp.raise_for_status()
+        updates = resp.json().get("result", [])
+    except Exception:
+        return group_size if isinstance(group_size, int) and group_size > 0 else 1
+
+    max_seen_id = last_update_id
+    for upd in updates:
+        uid = upd.get("update_id")
+        if isinstance(uid, int):
+            max_seen_id = uid if max_seen_id is None else max(max_seen_id, uid)
+
+        msg = upd.get("message") or upd.get("edited_message") or {}
+        sender_id = str((msg.get("chat") or {}).get("id", ""))
+        text = (msg.get("text") or "").strip()
+
+        if sender_id == CHAT_ID and re.fullmatch(r"\d+", text):
+            parsed = int(text)
+            if 1 <= parsed <= 20:
+                group_size = parsed
+                state["group_size"] = parsed
+                state["asked_group_size"] = True
+
+    if max_seen_id is not None:
+        state["last_update_id"] = max_seen_id
+
+    if not isinstance(group_size, int) or group_size < 1:
+        return 1
+    return group_size
+
+
 def load_state() -> dict:
     if not os.path.exists(STATE_FILE):
-        return {"schedule_notified": False, "booking_notified": False}
+        return {
+            "schedule_notified": False,
+            "booking_notified": False,
+            "group_size": None,
+            "asked_group_size": False,
+            "last_update_id": None,
+        }
     with open(STATE_FILE, "r", encoding="utf-8") as f:
         return json.load(f)
 
@@ -39,11 +90,6 @@ def save_state(state: dict) -> None:
 
 
 def pick_best_seats(available_seats: list[dict], group_size: int) -> str:
-    """
-    Scores available seats by proximity to the ideal auditorium sweet spot
-    (~65% back from the screen, dead center horizontally) and finds
-    `group_size` adjacent seats in the same row.
-    """
     if not available_seats:
         return "Seat map loaded, but no free seat coordinates were exposed."
 
@@ -66,7 +112,6 @@ def pick_best_seats(available_seats: list[dict], group_size: int) -> str:
 
         for i in range(len(seats) - group_size + 1):
             block = seats[i : i + group_size]
-            # Require contiguous seat numbers
             if all(block[j + 1]["num"] == block[j]["num"] + 1 for j in range(group_size - 1)):
                 block_center = sum(x["num"] for x in block) / group_size
                 score = (row_dist * 2.5) + abs(block_center - center_num)
@@ -81,7 +126,7 @@ def pick_best_seats(available_seats: list[dict], group_size: int) -> str:
     return f"{seat_labels} (Row {best_block[0]['row']}, centered ~2/3 back from screen)"
 
 
-def inspect_screenings() -> dict:
+def inspect_screenings(group_size: int) -> dict:
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page(viewport={"width": 1280, "height": 900})
@@ -91,10 +136,8 @@ def inspect_screenings() -> dict:
         body_text = page.inner_text("body")
         not_yet_showing = "this movie is not yet showing in cinemas" in body_text.lower()
 
-        # Find all session cards/buttons mentioning Azur City and a HH:MM time
         sessions = []
-        candidates = page.locator("a, button").all()
-        for el in candidates:
+        for el in page.locator("a, button").all():
             try:
                 txt = " ".join(el.inner_text().split())
             except Exception:
@@ -103,16 +146,16 @@ def inspect_screenings() -> dict:
             if not time_match:
                 continue
 
-            # Check parent container text for cinema & version tags (VO, VOSTFR, VA)
             parent_txt = el.evaluate(
                 "el => (el.closest('section, article, li, div') || el).innerText"
             )
             if CINEMA_NAME.lower() not in parent_txt.lower():
                 continue
 
-            is_original = any(
-                tag in parent_txt.upper() for tag in ["VOSTFR", "VOST", " VO", "VA"]
-            ) and "VF" not in parent_txt.upper()
+            is_original = (
+                any(tag in parent_txt.upper() for tag in ["VOSTFR", "VOST", " VO", "VA"])
+                and "VF" not in parent_txt.upper()
+            )
 
             sessions.append(
                 {
@@ -123,7 +166,6 @@ def inspect_screenings() -> dict:
                 }
             )
 
-        # Filter for original version first (fallback to any session if tag not explicit)
         ov_sessions = [s for s in sessions if s["is_original"]] or sessions
         ov_sessions.sort(key=lambda s: s["time"])
 
@@ -143,7 +185,6 @@ def inspect_screenings() -> dict:
                 page.wait_for_load_state("networkidle", timeout=20000)
                 page.wait_for_timeout(2500)
 
-                # Extract available seat elements from the interactive seat plan
                 raw_seats = page.evaluate(
                     """() => {
                         const nodes = document.querySelectorAll('[data-seat], [aria-label*="seat" i], [aria-label*="siège" i], button[class*="seat" i]');
@@ -160,7 +201,7 @@ def inspect_screenings() -> dict:
                     }"""
                 )
                 if raw_seats:
-                    seat_recommendation = pick_best_seats(raw_seats, GROUP_SIZE)
+                    seat_recommendation = pick_best_seats(raw_seats, group_size)
             except Exception:
                 pass
 
@@ -175,10 +216,17 @@ def inspect_screenings() -> dict:
 
 def main() -> None:
     state = load_state()
-    result = inspect_screenings()
-    changed = False
+    old_state_snapshot = json.dumps(state, sort_keys=True)
 
-    if result["schedule_available"] and not state["schedule_notified"]:
+    group_size = sync_group_size_from_telegram(state)
+
+    if state.get("group_size") is None and not state.get("asked_group_size"):
+        send_telegram("how many of u ? (Reply with a number, e.g. 1, 2, 3, 4)")
+        state["asked_group_size"] = True
+
+    result = inspect_screenings(group_size)
+
+    if result["schedule_available"] and not state.get("schedule_notified"):
         time_line = (
             f"🕒 First Original Version projection at {CINEMA_NAME}: {result['first_ov_time']}\n"
             if result["first_ov_time"]
@@ -190,19 +238,18 @@ def main() -> None:
             f"🔗 {FILM_URL}"
         )
         state["schedule_notified"] = True
-        changed = True
 
-    if result["booking_available"] and not state["booking_notified"]:
+    if result["booking_available"] and not state.get("booking_notified"):
         send_telegram(
             f"🎟️ Ticket reservations open at {CINEMA_NAME}!\n"
             f"🕒 First Original Version showtime: {result['first_ov_time']}\n"
-            f"💺 Best available seat(s) for {GROUP_SIZE}: {result['seat_suggestion']}\n"
+            f"👥 Group size: {group_size}\n"
+            f"💺 Best available seat(s): {result['seat_suggestion']}\n"
             f"🔗 Book now: {FILM_URL}"
         )
         state["booking_notified"] = True
-        changed = True
 
-    if changed:
+    if json.dumps(state, sort_keys=True) != old_state_snapshot:
         save_state(state)
 
 
