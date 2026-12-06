@@ -1,5 +1,5 @@
 {
-  "schedule_notified": true,
+  "schedule_notified": false,
   "booking_notified": false,
   "group_size": 1,
   "asked_group_size": true,
