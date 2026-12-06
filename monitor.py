@@ -1,13 +1,14 @@
 import json
 import os
 import re
-import requests
-from playwright.sync_api import sync_playwright
+from bs4 import BeautifulSoup
+from curl_cffi import requests
 
 FILM_URL = "https://www.pathe.tn/en/films/sahbek-rajel-3-3-57186"
+CINEMA_URL = "https://www.pathe.tn/en/cinemas/cinema-pathe-azur-city"
 CINEMA_NAME = "Pathé Azur City"
 STATE_FILE = "state.json"
-PREFERRED_TIME = None  # e.g. "21:00" or None for earliest Original Version
+PREFERRED_TIME = None  # Set e.g. "21:00" or None for earliest Original Version
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = str(os.environ["TELEGRAM_CHAT_ID"])
@@ -83,198 +84,112 @@ def save_state(state: dict) -> None:
         json.dump(state, f, indent=2)
 
 
-def pick_best_seats(available_seats: list[dict], group_size: int) -> str:
-    if not available_seats:
-        return "Open the booking link to select seats (seat map requires interactive session step)."
+def fetch_html(url: str) -> str:
+    resp = requests.get(
+        url,
+        impersonate="chrome120",
+        headers={
+            "Accept-Language": "en-US,en;q=0.9,fr;q=0.8",
+            "Referer": "https://www.pathe.tn/",
+        },
+        timeout=25,
+    )
+    resp.raise_for_status()
+    return resp.text
 
-    rows = sorted({s["row"] for s in available_seats})
-    ideal_row_idx = int(len(rows) * 0.65)
-    ideal_row = rows[min(ideal_row_idx, len(rows) - 1)]
 
-    by_row: dict[str, list[dict]] = {}
-    for s in available_seats:
-        by_row.setdefault(s["row"], []).append(s)
+def is_blocked_page(text: str) -> bool:
+    low = text.lower()
+    return "access error" in low or "allo houston" in low or "reference :" in low
 
-    best_block = None
-    best_score = float("inf")
 
-    for row_label, seats in by_row.items():
-        seats.sort(key=lambda x: x["num"])
-        max_num = max(x["num"] for x in seats)
-        center_num = (max_num + 1) / 2.0
-        row_dist = abs(rows.index(row_label) - rows.index(ideal_row))
+def extract_ov_times(html: str) -> list[str]:
+    soup = BeautifulSoup(html, "html.parser")
+    found: dict[str, bool] = {}
 
-        for i in range(len(seats) - group_size + 1):
-            block = seats[i : i + group_size]
-            if all(block[j + 1]["num"] == block[j]["num"] + 1 for j in range(group_size - 1)):
-                block_center = sum(x["num"] for x in block) / group_size
-                score = (row_dist * 2.5) + abs(block_center - center_num)
-                if score < best_score:
-                    best_score = score
-                    best_block = block
+    # 1. Look at elements containing HH:MM times
+    for tag in soup.find_all(["a", "button", "span", "div", "li"]):
+        txt = " ".join(tag.get_text(" ", strip=True).split())
+        if len(txt) > 120:
+            continue
+        m = re.search(r"\b([01]?\d|2[0-3]):[0-5]\d\b", txt)
+        if not m:
+            continue
+        t = m.group(0)
+        parent = tag.find_parent(["section", "article", "li", "div"])
+        ctx = (" ".join(parent.get_text(" ", strip=True).split()) if parent else txt).upper()
+        is_vf = "VF" in ctx and "VO" not in ctx
+        is_ov = any(k in ctx for k in ["VOSTFR", "VOST", "VO", "VA"]) and not is_vf
+        if t not in found or is_ov:
+            found[t] = is_ov
 
-    if not best_block:
-        return f"No {group_size} adjacent seats left together in one row—check seat map manually."
+    # 2. Also check any JSON/script blocks for showtime hours
+    for script in soup.find_all("script"):
+        raw = script.string or ""
+        if not raw:
+            continue
+        for m in re.finditer(r'"(?:start|time|hour|showtime|seance|date)[^"]*"\s*:\s*"[^"]*?([01]?\d|2[0-3]):([0-5]\d)', raw, re.I):
+            t = f"{int(m.group(1)):02d}:{m.group(2)}"
+            found.setdefault(t, True)
 
-    seat_labels = ", ".join(f"{s['row']}{s['num']}" for s in best_block)
-    return f"{seat_labels} (Row {best_block[0]['row']}, centered ~2/3 back from screen)"
+    ov_times = sorted([t for t, is_ov in found.items() if is_ov])
+    return ov_times if ov_times else sorted(found.keys())
+
+
+def seat_tip_for_group(group_size: int) -> str:
+    if group_size == 1:
+        return "Aim for a single aisle-adjacent or dead-center seat ~2/3 back from the screen."
+    return f"Aim for {group_size} adjacent seats in the middle rows (~2/3 back) so nobody gets split."
 
 
 def inspect_screenings(group_size: int) -> dict:
-    captured_json: list[str] = []
+    film_html = fetch_html(FILM_URL)
+    cinema_html = fetch_html(CINEMA_URL)
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = browser.new_page(viewport={"width": 1280, "height": 900})
-
-        def on_response(resp):
-            try:
-                ct = resp.headers.get("content-type", "")
-                if "json" in ct and "pathe.tn" in resp.url:
-                    captured_json.append(resp.text())
-            except Exception:
-                pass
-
-        page.on("response", on_response)
-        page.goto(FILM_URL, wait_until="domcontentloaded", timeout=45000)
-        page.wait_for_timeout(4000)
-
-        # 1. Dismiss cookie banner if present
-        for label in ["Accept", "Accepter", "Tout accepter", "Continue"]:
-            try:
-                btn = page.get_by_role("button", name=re.compile(label, re.I)).first
-                if btn.is_visible(timeout=1000):
-                    btn.click(timeout=1500)
-                    page.wait_for_timeout(1000)
-            except Exception:
-                pass
-
-        # 2. Click "Book now" / "Sessions" / "Pathé Azur City" if present
-        for label in ["Book", "Sessions", "Séances", "Azur City"]:
-            try:
-                el = page.get_by_text(re.compile(label, re.I)).first
-                if el.is_visible(timeout=1500):
-                    el.click(timeout=2000)
-                    page.wait_for_timeout(2000)
-            except Exception:
-                pass
-
-        def extract_sessions_from_dom() -> list[dict]:
-            raw_items = page.evaluate(
-                """() => {
-                    const results = [];
-                    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-                    let node;
-                    while ((node = walker.nextNode())) {
-                        const txt = (node.nodeValue || '').trim();
-                        if (/^([01]?\\d|2[0-3]):[0-5]\\d$/.test(txt)) {
-                            const el = node.parentElement;
-                            const card = el.closest('a, button, [role="button"], li, article, div') || el;
-                            const cardText = (card.innerText || '').replace(/\\s+/g, ' ').trim();
-                            results.push({ time: txt, context: cardText });
-                        }
-                    }
-                    return results;
-                }"""
-            )
-            found = []
-            for item in raw_items:
-                ctx = item["context"].upper()
-                is_vf = "VF" in ctx and "VO" not in ctx
-                is_original = any(tag in ctx for tag in ["VOSTFR", "VOST", "VO", "VA"]) and not is_vf
-                found.append(
-                    {
-                        "time": item["time"],
-                        "is_original": is_original,
-                        "context": item["context"],
-                    }
-                )
-            return found
-
-        sessions = extract_sessions_from_dom()
-
-        # 3. If today has no remaining sessions (e.g. evening), click the next date tab
-        if not sessions:
-            try:
-                date_tabs = page.locator("button, a, [role='tab']").filter(
-                    has_text=re.compile(r"\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun|Lun|Mar|Mer|Jeu|Ven|Sam|Dim)\b", re.I)
-                )
-                if date_tabs.count() > 1:
-                    date_tabs.nth(1).click(timeout=2500)
-                    page.wait_for_timeout(2500)
-                    sessions = extract_sessions_from_dom()
-            except Exception:
-                pass
-
-        # 4. Fallback: scan intercepted Pathé JSON payloads for showtimes
-        if not sessions and captured_json:
-            blob = "\n".join(captured_json)
-            for m in re.finditer(r'"(?:start|time|hour|showtime|date)[^"]*"\s*:\s*"[^"]*?([01]?\d|2[0-3]):([0-5]\d)', blob, re.I):
-                sessions.append(
-                    {
-                        "time": f"{m.group(1)}:{m.group(2)}",
-                        "is_original": True,
-                        "context": "JSON API",
-                    }
-                )
-
-        body_text = page.inner_text("body")
-        not_yet_showing = "this movie is not yet showing in cinemas" in body_text.lower()
-
-        unique_by_time: dict[str, dict] = {}
-        for s in sessions:
-            t = s["time"]
-            if t not in unique_by_time or s["is_original"]:
-                unique_by_time[t] = s
-
-        ordered = sorted(unique_by_time.values(), key=lambda x: x["time"])
-        ov_sessions = [s for s in ordered if s["is_original"]] or ordered
-
-        chosen = None
-        if PREFERRED_TIME:
-            chosen = next((s for s in ov_sessions if s["time"] == PREFERRED_TIME), None)
-        if not chosen and ov_sessions:
-            chosen = ov_sessions[0]
-
-        seat_recommendation = "Click the session time on Pathé to view live seat availability."
-        booking_found = chosen is not None
-
-        if chosen:
-            try:
-                time_el = page.get_by_text(chosen["time"], exact=True).first
-                if time_el.is_visible(timeout=2000):
-                    time_el.click(timeout=4000)
-                    page.wait_for_timeout(3500)
-
-                    raw_seats = page.evaluate(
-                        """() => {
-                            const nodes = document.querySelectorAll('[data-seat], [aria-label*="seat" i], [aria-label*="siège" i], button[class*="seat" i], circle[class*="seat" i], rect[class*="seat" i]');
-                            const free = [];
-                            for (const n of nodes) {
-                                const cls = (n.className || '').toString().toLowerCase();
-                                const disabled = n.disabled || cls.includes('occupied') || cls.includes('unavailable') || cls.includes('sold') || cls.includes('taken');
-                                if (disabled) continue;
-                                const label = n.getAttribute('data-seat') || n.getAttribute('aria-label') || n.textContent || '';
-                                const m = label.match(/([A-Z])\\s*-?\\s*(\\d+)/i);
-                                if (m) free.push({ row: m[1].toUpperCase(), num: parseInt(m[2], 10) });
-                            }
-                            return free;
-                        }"""
-                    )
-                    if raw_seats:
-                        seat_recommendation = pick_best_seats(raw_seats, group_size)
-            except Exception:
-                pass
-
-        print("DEBUG_BODY_SAMPLE:", " ".join(body_text.split())[:350])
-        browser.close()
+    if is_blocked_page(film_html) or is_blocked_page(cinema_html):
         return {
-            "schedule_available": (not not_yet_showing) or len(ordered) > 0,
-            "booking_available": booking_found,
-            "first_ov_time": chosen["time"] if chosen else None,
-            "all_times": [s["time"] for s in ov_sessions],
-            "seat_suggestion": seat_recommendation,
+            "blocked": True,
+            "schedule_available": False,
+            "booking_available": False,
+            "first_ov_time": None,
+            "all_times": [],
+            "seat_tip": seat_tip_for_group(group_size),
         }
+
+    film_soup = BeautifulSoup(film_html, "html.parser")
+    cinema_soup = BeautifulSoup(cinema_html, "html.parser")
+
+    film_text = " ".join(film_soup.get_text(" ", strip=True).split()).lower()
+    cinema_text = " ".join(cinema_soup.get_text(" ", strip=True).split()).lower()
+
+    not_yet_showing = "this movie is not yet showing in cinemas" in film_text
+    has_movie_in_cinema = "sahbek" in cinema_text and "rajel" in cinema_text
+
+    ov_times = extract_ov_times(film_html)
+    chosen_time = None
+    if PREFERRED_TIME and PREFERRED_TIME in ov_times:
+        chosen_time = PREFERRED_TIME
+    elif ov_times:
+        chosen_time = ov_times[0]
+
+    booking_links = [
+        a["href"]
+        for a in film_soup.find_all("a", href=True)
+        if any(w in a["href"].lower() or w in a.get_text(" ", strip=True).lower() for w in ["ticket", "billet", "book", "session", "seance"])
+    ]
+
+    schedule_available = (not not_yet_showing) or has_movie_in_cinema or (len(ov_times) > 0)
+    booking_available = (len(ov_times) > 0) or (len(booking_links) > 0)
+
+    return {
+        "blocked": False,
+        "schedule_available": schedule_available,
+        "booking_available": booking_available,
+        "first_ov_time": chosen_time,
+        "all_times": ov_times,
+        "seat_tip": seat_tip_for_group(group_size),
+    }
+
 
 def main() -> None:
     state = load_state()
@@ -288,6 +203,12 @@ def main() -> None:
 
     result = inspect_screenings(group_size)
     print("DEBUG:", result)
+
+    if result["blocked"]:
+        print("Akamai blocked request on this run; skipping state change so next run retries.")
+        if json.dumps(state, sort_keys=True) != old_state_snapshot:
+            save_state(state)
+        return
 
     if result["schedule_available"] and not state.get("schedule_notified"):
         time_line = (
@@ -303,14 +224,15 @@ def main() -> None:
         state["schedule_notified"] = True
 
     if result["booking_available"] and not state.get("booking_notified"):
-        times_list = ", ".join(result["all_times"]) if result["all_times"] else result["first_ov_time"]
+        times_str = ", ".join(result["all_times"]) if result["all_times"] else "Check page"
+        first_str = result["first_ov_time"] or "Check page"
         send_telegram(
-            f"🎟️ Ticket reservations open at {CINEMA_NAME}!\n"
-            f"🕒 First Original Version showtime: {result['first_ov_time']}\n"
-            f"📅 All detected OV times: {times_list}\n"
+            f"🎟️ Screenings / booking info at {CINEMA_NAME}!\n"
+            f"🕒 First Original Version time: {first_str}\n"
+            f"📅 All detected times: {times_str}\n"
             f"👥 Group size: {group_size}\n"
-            f"💺 Best available seat(s): {result['seat_suggestion']}\n"
-            f"🔗 Book now: {FILM_URL}"
+            f"💺 Seat strategy: {result['seat_tip']}\n"
+            f"🔗 {FILM_URL}"
         )
         state["booking_notified"] = True
 
