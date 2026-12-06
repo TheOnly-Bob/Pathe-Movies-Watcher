@@ -1,6 +1,6 @@
 {
   "schedule_notified": true,
-  "booking_notified": false,
+  "booking_notified": true,
   "group_size": 1,
   "asked_group_size": true,
   "last_update_id": 952138979
