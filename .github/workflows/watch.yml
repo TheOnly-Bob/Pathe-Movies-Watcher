@@ -11,6 +11,9 @@ permissions:
 jobs:
   check-pathe:
     runs-on: ubuntu-latest
+    concurrency:
+      group: pathe-watch
+      cancel-in-progress: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -34,4 +37,4 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git diff --quiet state.json || (git add state.json && git commit -m "Update watcher state" && git push)
+          git diff --quiet state.json || (git add state.json && git commit -m "Update watcher state" && git pull --rebase && git push)
