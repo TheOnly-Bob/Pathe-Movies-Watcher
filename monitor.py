@@ -174,6 +174,8 @@ def main() -> None:
     old_state_snapshot = json.dumps(state, sort_keys=True)
 
     group_size = sync_group_size_from_telegram(state)
+    if json.dumps(state, sort_keys=True) != old_state_snapshot:
+        save_state(state)
 
     # 1. Ask for group size first and WAIT until user answers before sending seat advice
     if group_size is None:
@@ -205,6 +207,7 @@ def main() -> None:
             f"🔗 {FILM_URL}"
         )
         state["schedule_notified"] = True
+        save_state(state)
 
     if result["booking_available"] and not state.get("booking_notified"):
         times_str = ", ".join(result["all_times"])
@@ -217,7 +220,7 @@ def main() -> None:
             f"🔗 Book now: {FILM_URL}"
         )
         state["booking_notified"] = True
-
+        save_state(state)
     if json.dumps(state, sort_keys=True) != old_state_snapshot:
         save_state(state)
 
