@@ -119,6 +119,7 @@ def fetch_showtimes_from_pathe_api(film_url: str, film_html: str = "") -> list[d
         next_data = re.search(r'<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>', film_html, re.S)
         if next_data:
             print("DEBUG_NEXT_DATA_SAMPLE:", next_data.group(1)[:400])
+    return []
 
 def seat_tip_for_group(group_size: int) -> str:
     if group_size == 1:
